@@ -1,7 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-瑪奇 Mobile (PC) — 任務推進助手 v22
+瑪奇 Mobile (PC) — 任務推進助手 v23
 - 升級獎勵 → 暗底+亮色卡片找最左邊那張（不挑顏色），點完再點「確定」
+  （「確定」只認底部綠色長條按鈕，避免背景亮霧被誤認為按鈕而一直猛點）
 - 任務通關 → 確認；副本結算 → 離開；樓層詳情 → 右下「進入」
 - 地下城入口 → 紫色按鈕（只在有「地下城/廢墟」字樣時啟用，且紫色門檻收緊）
 - 道具詳情 → 綠色使用；NPC 對話 → 橙色選項；對話畫面 → 綠色選項
@@ -215,6 +216,29 @@ def find_green(img, wd, hg):
                        lambda r, g, b: (g > 120) & ((g - r) > 40) & ((g - b) > 30),
                        GREEN_MIN_PIXELS)
 
+def find_reward_confirm(img, wd, hg):
+    """升級獎勵的「確定」：只認底部中央的綠色長條按鈕。
+
+    不能沿用 find_bright（亮色）判斷：升級獎勵背景底部常有偏藍的亮霧，
+    會被當成「確定」按鈕而不斷點擊，真正的卡片反而永遠沒被選到。
+    """
+    z = REWARD_CONFIRM_ZONE
+    x1, x2 = int(wd * z[0]), int(wd * z[1])
+    y1, y2 = int(hg * z[2]), int(hg * z[3])
+    roi = img[y1:y2, x1:x2].astype(np.int16)
+    b = roi[:, :, 0]; g = roi[:, :, 1]; r = roi[:, :, 2]
+    mask = (g > 120) & ((g - r) > 40) & ((g - b) > 30)
+    cnt = int(mask.sum())
+    if cnt < REWARD_CONFIRM_MIN:
+        return None
+    ys, xs = np.where(mask)
+    bw = int(xs.max() - xs.min() + 1)
+    bh = int(ys.max() - ys.min() + 1)
+    # 按鈕是寬扁的橫向長條，排除零散綠色光點
+    if bw < wd * 0.15 or bh < hg * 0.02 or bw < bh * 2:
+        return None
+    return (int(xs.mean()) + x1, int(ys.mean()) + y1, cnt)
+
 def find_reward_left_card(img, wd, hg):
     try:
         z = REWARD_CARD_ZONE
@@ -225,26 +249,42 @@ def find_reward_left_card(img, wd, hg):
         mask = _bright_mask(r, g, b)
         if int(mask.sum()) < 500:
             return None
-        ys, xs = np.where(mask)
-        order = np.argsort(xs)
-        xs_s = xs[order]
-        gap = max(1, int(wd * 0.03))
-        groups = []
-        start = 0
-        for i in range(1, len(xs_s)):
-            if xs_s[i] - xs_s[i - 1] > gap:
-                groups.append((start, i))
-                start = i
-        groups.append((start, len(xs_s)))
-        for st, en in groups:
-            if en - st >= 300:
-                sel = order[st:en]
-                cx = float(xs[sel].mean()) + x1
-                cy = float(ys[sel].mean()) + y1
-                return (int(cx), int(cy))
+        # 卡片左右邊框是又高又亮的直線，column 投影會形成高峰。
+        # 不能只看 x 座標的空隙：三張卡的發光常黏在一起，會被當成一張而點到中間卡。
+        cols = mask.sum(axis=0)
+        th = float(cols.max()) * 0.5
+        nz = np.nonzero(cols >= th)[0]
+        if len(nz) == 0:
+            return None
+        segs = []
+        st = pr = int(nz[0])
+        for c in nz[1:]:
+            c = int(c)
+            if c - pr > 3:
+                segs.append((st, pr)); st = c
+            pr = c
+        segs.append((st, pr))
+        edges = []
+        for s, e in segs:
+            wts = cols[s:e + 1].astype(np.float64)
+            edges.append(float((np.arange(s, e + 1) * wts).sum() / wts.sum()) + x1)
+        # 最左邊那張卡：第一個強邊 + 它右側第一個強邊；中點就是卡片中心。
+        pair = None
+        for i in range(len(edges) - 1):
+            if edges[i + 1] - edges[i] >= wd * 0.04:
+                pair = (edges[i], edges[i + 1]); break
+        if pair is None:
+            return None
+        left, right = pair
+        sub = mask[:, max(0, int(round(left - x1))):int(round(right - x1)) + 1]
+        ys, xs = np.where(sub)
+        if len(xs) == 0:
+            return None
+        cx = float(xs.mean()) + int(round(left))
+        cy = float(ys.mean()) + y1
+        return (int(cx), int(cy))
     except Exception:
         return None
-    return None
 
 def is_reward_screen(img, wd, hg):
     try:
@@ -365,7 +405,7 @@ def main():
             if time.time() >= reward_cd:
                 is_reward = has_any(res, REWARD_TRIGGERS) or (not moving and is_reward_screen(img, wd, hg))
                 if is_reward:
-                    cb = find_bright(img, wd, hg, REWARD_CONFIRM_ZONE, REWARD_CONFIRM_MIN)
+                    cb = find_reward_confirm(img, wd, hg)
                     if cb:
                         px, py = jit(cb[0] + x), jit(cb[1] + y)
                         print("→ 升級獎勵：點「確定」@(%d,%d) 像素=%d" % (px, py, cb[2]))
@@ -388,7 +428,7 @@ def main():
 
             # 2.5) 剛點完卡片 → 等「確定」
             if time.time() < reward_pending_until:
-                cb = find_bright(img, wd, hg, REWARD_CONFIRM_ZONE, REWARD_CONFIRM_MIN)
+                cb = find_reward_confirm(img, wd, hg)
                 if cb:
                     px, py = jit(cb[0] + x), jit(cb[1] + y)
                     print("→ 升級獎勵：點「確定」@(%d,%d) 像素=%d" % (px, py, cb[2]))
