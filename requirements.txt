@@ -1,0 +1,5 @@
+mss
+pyautogui
+rapidocr_onnxruntime
+numpy
+pillow
