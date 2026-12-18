@@ -1,9 +1,12 @@
 # -*- coding: utf-8 -*-
 """
-瑪奇 Mobile (PC) — 任務推進助手 v26（背景點擊／不移動滑鼠）
+瑪奇 Mobile (PC) — 任務推進助手 v29（交付道具／刻印強化引導）
 - 升級獎勵 → 暗底+亮色卡片找最左邊那張（不挑顏色），點完再點「確定」
   （「確定」只認底部綠色長條按鈕，避免背景亮霧被誤認為按鈕而一直猛點）
 - 動畫播放時 → 點右上角「跳過動畫」
+- 同一位置連續點擊仍沒進展、而且該位置被其他視窗蓋住時 → 自動把遊戲切回前景重新辨識
+- 交付類型任務（「傳達」畫面）→ 自動選取道具／按傳達／確認交付；需要解除配戴時會提示
+- 刻印強化引導 → 自動按右下角綠色「強化+1」按鈕
 - 主線卡等級時 → 半自動刷副本：主線要求「達成XX級」就進入刷本模式，
   等你手動打開副本關卡頁後，自動選最高可打難度 → 進入 → 打完 → 再進，
   升到目標等級就停止（重新啟動 run.bat 回到一般主線流程）
@@ -47,16 +50,28 @@ JITTER_PX = 3
 RAND_EXTRA = 0.25
 MOVE_THRESHOLD = 6.0
 
-# ===================== 背景點擊模式 =====================
-# True = 用 PostMessage 直接把點擊送進遊戲視窗，系統游標不會移動、不搶前景焦點。
+# ===================== 不搶前景的點擊模式 =====================
+# 實測：這款 Unity 遊戲用「真實游標位置」判斷點擊，只送 PostMessage 不移動游標會點不到目標。
+# True = 快速借用模式：每次點擊把游標瞬移到目標、送出滑鼠事件後「立刻移回原位」，
+#        其餘時間滑鼠完全自由；不會把遊戲切前景。每次約借用 0.2 秒。
 # 遊戲視窗必須留在螢幕畫面上（不能被其他視窗遮住），mss 才抓得到遊戲畫面。
-# 設 False = 舊版前景模式（pyautogui 實際移動滑鼠）。
+# 設 False = 舊版前景模式（pyautogui.click，游標會留在點擊位置）。
 BACKGROUND_INPUT = True
 BACKGROUND_CLICK_HOLD = 0.06
+CURSOR_BORROW_SETTLE = 0.15
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
 MK_LBUTTON = 0x0001
+VK_LBUTTON = 0x01
+VK_RBUTTON = 0x02
+
+# 卡住自救：同一位置在 10 秒內連續點到第 3 次，且該點被其他視窗遮住 → 強制切回遊戲前景。
+CLICK_REPEAT_PX = 24
+CLICK_REPEAT_MAX_GAP = 10.0
+STUCK_REPEAT_THRESHOLD = 3
+FOREGROUND_RETRY_COOLDOWN = 8.0
+_click_streak = {"x": 0, "y": 0, "count": 0, "time": 0.0, "last_foreground_try": 0.0}
 
 ORANGE_ZONE = (0.18, 0.50, 0.84, 0.99)
 ORANGE_MIN_PIXELS = 300
@@ -182,26 +197,149 @@ def _client_mouse_lparam(hwnd, screen_x, screen_y):
         raise RuntimeError("ScreenToClient 失敗")
     return _make_mouse_lparam(pt.x, pt.y), int(pt.x), int(pt.y)
 
-def background_click(win, screen_x, screen_y):
-    """不移動系統滑鼠：把左鍵事件直接 PostMessage 給遊戲視窗。"""
+def _wait_user_mouse_released(max_wait=1.5):
+    """使用者正按住滑鼠（拖曳／選取）時先不要搶游標，最多等 max_wait 秒。"""
+    u = ctypes.windll.user32
+    t0 = time.time()
+    while time.time() - t0 < max_wait:
+        if not (u.GetAsyncKeyState(VK_LBUTTON) & 0x8000 or u.GetAsyncKeyState(VK_RBUTTON) & 0x8000):
+            return
+        time.sleep(0.05)
+
+def cursor_borrow_click(win, screen_x, screen_y):
+    """游標瞬移到目標 → 同步送出點擊 → 立刻移回原本位置。
+
+    實測這款 Unity 遊戲會用真實游標位置判定滑鼠點擊，純 PostMessage 不移動游標沒用。
+    SendMessage 是同步的，確定遊戲處理完 down/up 才把游標歸位。
+    """
     hwnd = getattr(win, "_hWnd", None)
     if not hwnd:
         raise RuntimeError("找不到遊戲視窗代碼（hwnd）")
     lp, _cx, _cy = _client_mouse_lparam(hwnd, screen_x, screen_y)
     u = ctypes.windll.user32
-    ok = u.PostMessageW(hwnd, WM_MOUSEMOVE, 0, lp)
-    time.sleep(0.02)
-    ok = u.PostMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp) and ok
-    time.sleep(BACKGROUND_CLICK_HOLD)
-    ok = u.PostMessageW(hwnd, WM_LBUTTONUP, 0, lp) and ok
-    if not ok:
-        raise RuntimeError("PostMessage 送出點擊失敗")
+    old = wintypes.POINT()
+    if not u.GetCursorPos(ctypes.byref(old)):
+        raise RuntimeError("GetCursorPos 失敗")
+    _wait_user_mouse_released()
+    target_x, target_y = int(screen_x), int(screen_y)
+    moved = (old.x != target_x or old.y != target_y)
+    try:
+        if moved:
+            if not u.SetCursorPos(target_x, target_y):
+                raise RuntimeError("SetCursorPos 失敗")
+            time.sleep(CURSOR_BORROW_SETTLE)  # 等遊戲更新到新游標位置
+        u.SendMessageW(hwnd, WM_MOUSEMOVE, 0, lp)
+        u.SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, lp)
+        time.sleep(BACKGROUND_CLICK_HOLD)
+        u.SendMessageW(hwnd, WM_LBUTTONUP, 0, lp)
+    finally:
+        if moved:
+            u.SetCursorPos(old.x, old.y)  # 立刻歸位
+
+def _is_click_point_covered(win, screen_x, screen_y):
+    """螢幕上這個點是不是被別的視窗（不是遊戲）蓋住了。"""
+    hwnd = getattr(win, "_hWnd", None)
+    if not hwnd:
+        return False
+    try:
+        u = ctypes.windll.user32
+        h = u.WindowFromPoint(wintypes.POINT(int(screen_x), int(screen_y)))
+        if not h:
+            return True
+        root = u.GetAncestor(h, 2) or h  # GA_ROOT
+        return root != hwnd
+    except Exception:
+        return False
+
+def _force_game_foreground(win):
+    """把遊戲視窗拉回前景；一般 SetForegroundWindow、附加前景執行緒、Alt 鍵解鎖依序嘗試。"""
+    hwnd = getattr(win, "_hWnd", None)
+    if not hwnd:
+        return False
+    u = ctypes.windll.user32
+    k = ctypes.windll.kernel32
+    try:
+        if u.IsIconic(hwnd):
+            u.ShowWindow(hwnd, 9)  # SW_RESTORE
+        if u.GetForegroundWindow() == hwnd:
+            return True
+        try:
+            win.activate()
+        except Exception:
+            pass
+        time.sleep(0.35)
+        if u.GetForegroundWindow() == hwnd:
+            return True
+
+        # Windows 的前景鎖：附加到目前前景執行緒後再 SetForegroundWindow
+        fg = u.GetForegroundWindow()
+        fg_tid = u.GetWindowThreadProcessId(fg, None) if fg else 0
+        cur_tid = k.GetCurrentThreadId()
+        attached = False
+        if fg_tid and fg_tid != cur_tid:
+            attached = bool(u.AttachThreadInput(cur_tid, fg_tid, True))
+        try:
+            u.BringWindowToTop(hwnd)
+            u.SetForegroundWindow(hwnd)
+        finally:
+            if attached:
+                u.AttachThreadInput(cur_tid, fg_tid, False)
+        time.sleep(0.35)
+        if u.GetForegroundWindow() == hwnd:
+            return True
+
+        # 最後手段：切換前景（某些 Windows 版本對背景程式較嚴格）
+        try:
+            u.SwitchToThisWindow(hwnd, True)
+            time.sleep(0.35)
+        except Exception:
+            pass
+        return u.GetForegroundWindow() == hwnd
+    except Exception:
+        return False
+
+def _before_click_stuck_guard(win, screen_x, screen_y):
+    """連續重複點同一位置、且該位置被別的視窗遮住時：切回遊戲前景並略過這次舊座標點擊。
+
+    回傳 True = 可以照常點擊；False = 已觸發自救，這一輪先不要用舊的 OCR 座標點。
+    """
+    now = time.time()
+    st = _click_streak
+    same = (st["count"] and now - st["time"] <= CLICK_REPEAT_MAX_GAP and
+            abs(screen_x - st["x"]) <= CLICK_REPEAT_PX and abs(screen_y - st["y"]) <= CLICK_REPEAT_PX)
+    if same:
+        st["count"] += 1
+    else:
+        st.update(x=int(screen_x), y=int(screen_y), count=1)
+    st["time"] = now
+    if st["count"] < STUCK_REPEAT_THRESHOLD:
+        return True
+    if now - st["last_foreground_try"] < FOREGROUND_RETRY_COOLDOWN:
+        return True
+
+    st["last_foreground_try"] = now
+    if _is_click_point_covered(win, screen_x, screen_y):
+        print("⚠ 同一位置已連續點 %d 次、該位置被其他視窗遮住 → 暫停這次點擊，強制把遊戲切回前景。"
+              % st["count"])
+        ok = _force_game_foreground(win)
+        st["count"] = 0
+        if ok:
+            print("  → 已把遊戲切回前景；下一輪重新辨識畫面後再繼續。")
+        else:
+            print("  → 嘗試切回前景失敗（Windows 可能不允許背景程式切換焦點）；請手動點一下遊戲視窗。")
+        return False
+    print("⚠ 同一位置已連續點 %d 次但沒有被遮住；可能是遊戲本身卡住，繼續觀察。" % st["count"])
+    st["count"] = 0
+    return True
 
 def click_at(win, screen_x, screen_y):
+    if not _before_click_stuck_guard(win, screen_x, screen_y):
+        return False
     if BACKGROUND_INPUT:
-        background_click(win, screen_x, screen_y)
+        cursor_borrow_click(win, screen_x, screen_y)
     else:
         pyautogui.click(screen_x, screen_y)
+    return True
 
 def clean(s):
     bad = " \t\r\n\u3000·.,，。!！?？:：;；'\"“”‘’()（）[]【】<>《》-—–_/\\|→+♦◆"
@@ -414,6 +552,104 @@ def read_page_silver(img):
         pass
     return None
 
+# ===================== 交付（傳達）與刻印強化引導 =====================
+ENHANCE_GREEN_ZONE = (0.60, 1.00, 0.86, 0.99)
+ENHANCE_GREEN_MIN = 800
+
+def _norm_ui_text(text):
+    """OCR 文字正規化（給對話/按鈕比對用；保留 / 和數字）。"""
+    t = re.sub(r"\s+", "", str(text))
+    for a, b in (("传", "傳"), ("伝", "傳"), ("达", "達"), ("确", "確"), ("认", "認"),
+                 ("强", "強"), ("无", "無"), ("会", "會"), ("将", "將"),
+                 ("装", "裝"), ("备", "備"), ("与", "與"), ("击", "擊"),
+                 ("动", "動"), ("画", "畫"), ("级", "級"), ("难", "難"),
+                 ("确", "確"), ("＋", "+"), ("赢", "贏")):
+        t = t.replace(a, b)
+    return t
+
+def plan_delivery(res, wd, hg):
+    """判斷目前是不是「傳達」（交付道具）畫面，以及下一步該點哪裡。
+
+    回傳 {"action": ..., "xy": ...}；不是傳達畫面回 None。
+    action:
+      confirm  = 「將交付裝備…仍要交付嗎？」確認彈窗 → 點「確認」
+      deliver  = 道具已放入、綠色「傳達」可按 → 點「傳達」
+      pick     = 數量還不足 → 點右側清單最上面的可交付道具
+      equipped = 「配戴中的道具無法交付」→ 需要玩家先解除配戴
+      wait     = 畫面讀取中
+    """
+    try:
+        rows = []
+        for box, text, score in (res or []):
+            if score < MIN_CONF:
+                continue
+            cx, cy = _box_center(box)
+            rows.append((cx, cy, _norm_ui_text(text)))
+        has_title = any("傳達" in t and cy < hg * 0.15 and cx < wd * 0.30
+                        for cx, cy, t in rows)
+        if not has_title:
+            return None
+        joined = "".join(t for _cx, _cy, t in rows)
+
+        # 1) 符文會消失的確認彈窗優先於底下的傳達畫面
+        if ("仍要交付" in joined or "符文也會一併消失" in joined
+                or "符文也会一并消失" in joined):
+            for cx, cy, t in rows:
+                if cy > hg * 0.78 and t.startswith("確"):
+                    return {"action": "confirm", "xy": (int(cx), int(cy))}
+            return {"action": "wait"}
+
+        # 2) 要交付的裝備穿在身上
+        if "配戴中的道具無法交付" in joined or "配戴中的道具无法交付" in joined:
+            return {"action": "equipped"}
+
+        # 3) 綠色傳達按鈕（在標題「傳達」下方、畫面左半）
+        button = None
+        for cx, cy, t in rows:
+            if "傳達" in t and cy > hg * 0.30 and cx < wd * 0.60:
+                button = (int(cx), int(cy))
+                break
+        if button is None:
+            return {"action": "wait"}
+
+        # 4) 中央數量 x/y；有任一項 x < y 就表示還要從右側清單選道具
+        fracs = re.findall(r"(\d{1,2})/(\d{1,2})", joined)
+        need_more = any(int(a) < int(b) for a, b in fracs)
+        if need_more:
+            cands = [(cy, cx) for cx, cy, t in rows
+                     if cx > wd * 0.60 and hg * 0.14 < cy < hg * 0.55 and t
+                     and not any(skip in t for skip in ("長按", "道具可", "詳細", "详细"))]
+            if cands:
+                cy, cx = min(cands)
+                return {"action": "pick", "xy": (int(cx), int(cy))}
+            return {"action": "pick", "xy": (int(wd * 0.67), int(hg * 0.17))}
+        return {"action": "deliver", "xy": button}
+    except Exception:
+        return None
+
+def find_enhance_button(res, img, wd, hg):
+    """找「刻印強化」畫面的綠色「強化+1」按鈕中心；不是這個畫面回 None。"""
+    try:
+        header = False
+        for box, text, score in (res or []):
+            if score < MIN_CONF:
+                continue
+            cx, cy = _box_center(box)
+            t = _norm_ui_text(text)
+            if "強化+1" in t:
+                return (int(cx), int(cy))
+            if cy < hg * 0.13 and "刻印強化" in t and len(t) <= 8:
+                header = True
+        if header:
+            blob = _color_blob(img, wd, hg, ENHANCE_GREEN_ZONE,
+                               lambda r, g, b: (g > 120) & ((g - r) > 40) & ((g - b) > 30),
+                               ENHANCE_GREEN_MIN)
+            if blob:
+                return (int(blob[0]), int(blob[1]))
+    except Exception:
+        pass
+    return None
+
 def _bright_mask(r, g, b):
     mx = np.maximum(np.maximum(r, g), b)
     mn = np.minimum(np.minimum(r, g), b)
@@ -570,7 +806,7 @@ def main():
               % (win.title, win.left, win.top, win.width, win.height))
         if BACKGROUND_INPUT:
             if not getattr(win, "_hWnd", None):
-                print("⚠ 背景模式找不到遊戲視窗代碼（hwnd）；請把 BACKGROUND_INPUT 改回 False 使用前景模式。")
+                print("⚠ 借用游標模式找不到遊戲視窗代碼（hwnd）；請把 BACKGROUND_INPUT 改回 False 使用前景模式。")
                 return
         else:
             try: win.activate()
@@ -583,7 +819,8 @@ def main():
     rel = load_or_calibrate(win)
 
     if BACKGROUND_INPUT:
-        print("背景點擊模式：不會移動滑鼠、不會把遊戲切到前景。")
+        print("短暫借用游標模式：每次點擊只會把游標瞬移到目標約 0.2 秒，點完立刻移回原位。")
+        print("其餘時間滑鼠完全自由，也不會把遊戲切到前景。")
         print("請讓遊戲視窗留在螢幕畫面上、不要被其他視窗遮住（被遮住時 OCR 會讀到別的視窗）。")
         print("停止：按 Ctrl+C（可先點一下這個黑色視窗）。")
         print("3 秒後開始…")
@@ -597,7 +834,7 @@ def main():
         time.sleep(0.3)
         print("開始！停止：Ctrl+C，或滑鼠甩到左上角")
     else:
-        print("開始！背景模式停止：Ctrl+C")
+        print("開始！不搶前景模式停止：Ctrl+C")
 
     n = 0
     last_action = time.time()
@@ -621,6 +858,10 @@ def main():
     farm_diff_cd = 0.0
     farm_diff_tier = None
     farm_diff_tries = 0
+    delivery_cd = 0.0
+    delivery_warn_cd = 0.0
+    delivery_pause_until = 0.0
+    enhance_cd = 0.0
 
     while True:
         try:
@@ -698,6 +939,57 @@ def main():
                 if find_purple(img, wd, hg) or has_any(res, ["進入", "进入"]):
                     time.sleep(POLL + random.uniform(0, 0.12))
                     continue
+
+            # 0.6) 交付類型任務（任何會開「傳達」畫面的任務都通用）
+            plan = plan_delivery(res, wd, hg)
+            if plan is None and time.time() < delivery_pause_until:
+                # 已提示玩家手動解除配戴：暫停其他自動點擊，等你處理完回到傳達畫面
+                time.sleep(POLL + random.uniform(0, 0.12))
+                continue
+            if plan:
+                delivery_pause_until = 0.0
+                action = plan.get("action")
+                if action == "equipped":
+                    if now >= delivery_warn_cd:
+                        delivery_warn_cd = now + 10.0
+                        print("⚠ 要交付的裝備目前穿在身上（配戴中的道具無法交付）。")
+                        print("  → 請到背包把該裝備「解除配戴」再重新打開傳達畫面；這 2 分鐘內我會先暫停其他點擊，之後自動繼續。")
+                    delivery_pause_until = now + 120.0
+                    time.sleep(POLL + random.uniform(0, 0.12))
+                    continue
+                if action == "wait":
+                    time.sleep(POLL + random.uniform(0, 0.12))
+                    continue
+                if time.time() < delivery_cd:
+                    time.sleep(POLL + random.uniform(0, 0.12))
+                    continue
+                tx, ty = plan["xy"]
+                sx, sy = jit(x + tx), jit(y + ty)
+                if action == "confirm":
+                    print("→ 交付確認：點「確認」（接受符文消失）@(%d,%d)" % (sx, sy))
+                elif action == "deliver":
+                    print("→ 傳達：點「傳達」@(%d,%d)" % (sx, sy))
+                else:
+                    print("→ 傳達：點選右側要交付的道具 @(%d,%d)" % (sx, sy))
+                click_at(win, sx, sy)
+                last_action = time.time()
+                delivery_cd = time.time() + 1.5
+                pause(AFTER_CLICK)
+                continue
+
+            # 0.7) 刻印強化引導：只按右下角綠色「強化+1」，其餘動畫交給遊戲
+            enhance_xy = find_enhance_button(res, img, wd, hg)
+            if enhance_xy:
+                if time.time() >= enhance_cd:
+                    ex, ey = jit(x + enhance_xy[0]), jit(y + enhance_xy[1])
+                    print("→ 刻印強化：點綠色「強化+1」@(%d,%d)" % (ex, ey))
+                    click_at(win, ex, ey)
+                    last_action = time.time()
+                    enhance_cd = time.time() + 4.0
+                    pause(AFTER_CLICK)
+                    continue
+                time.sleep(POLL + random.uniform(0, 0.12))
+                continue
 
             # 1) 畫面規則
             sr = match_screen_rule(res)
