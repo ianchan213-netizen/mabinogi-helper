@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-瑪奇 Mobile (PC) — 任務推進助手 v29（交付道具／刻印強化引導）
+瑪奇 Mobile (PC) — 任務推進助手 v31（卡等刷本實機修正）
 - 升級獎勵 → 暗底+亮色卡片找最左邊那張（不挑顏色），點完再點「確定」
   （「確定」只認底部綠色長條按鈕，避免背景亮霧被誤認為按鈕而一直猛點）
 - 動畫播放時 → 點右上角「跳過動畫」
@@ -101,6 +101,10 @@ REWARD_CONFIRM_ZONE = (0.26, 0.64, 0.84, 0.99)
 REWARD_CONFIRM_MIN = 800
 REWARD_DARK_MAX = 60
 REWARD_CARD_ZONE = (0.28, 0.98, 0.28, 0.70)
+# 戰利品清單也是暗底＋亮卡片，不能被當成「升級獎勵」一直點卡片。
+# 實測 OCR 會把「發現的戰利品」讀成「發現的利品」；裝備比較頁則有耐久度／配戴中等字。
+REWARD_EXCLUDE_TRIGGERS = ["利品", "耐久度", "配戴中", "可配戴寶石",
+                           "再次挑戰", "再次挑战", "前往下一個層", "前往下一个层"]
 
 TARGETS = [
     (0, ["確認", "确认", "確定", "确定", "領取獎勵", "领取奖励", "領取", "领取",
@@ -114,7 +118,9 @@ TARGETS = [
 
 SCREEN_RULES = [
     (["任務通關", "任务通关"], 0.456, 0.926),
-    (["獲得的戰利品", "获得的战利品", "戰利品", "战利品"], 0.497, 0.903),
+    (["地下城通關", "地下城通关"], 0.500, 0.902),
+    (["獲得的戰利品", "获得的战利品", "發現的戰利品", "发现的战利品",
+      "發現的利品", "发现的利品", "戰利品", "战利品"], 0.497, 0.903),
     (["掃蕩", "扫荡"], 0.735, 0.902),
 ]
 
@@ -122,6 +128,9 @@ SCREEN_RULES = [
 AUTO_FARM = True          # False = 完全停用卡等刷副本
 FARM_MAX_RUNS = 30        # 一次卡等最多自動進幾場（避免銀幣花光；0 = 不限）
 FARM_DEFAULT_COST = 10    # 讀不到「xx 進入」的費用時，用來檢查銀幣的預設值
+# 靜態等級表只能當參考：實測 Lv.33 時遊戲用「推薦」標記的是賽維爾 1層2區 困難（畫面 Lv.32 建議），
+# 和靜態表推算的 Lv.33 不同。難度以遊戲畫面的「推薦」與 Lv.xx 建議為準。
+FARM_REQUIRE_HIGHEST = False
 FARM_DIFF_COOLDOWN = 1.8  # 點完難度後等畫面更新
 FARM_LEVEL_CHECK_EVERY = 3.0
 FARM_STATUS_EVERY = 12.0
@@ -407,8 +416,12 @@ def find_short_word(res, words):
 def _box_center(box):
     return (sum(p[0] for p in box) / 4.0, sum(p[1] for p in box) / 4.0)
 
-def find_level_gate(res, wd=None):
-    """右側任務追蹤若出現「達成55級」這類字樣，回傳目標等級；否則 None。"""
+def find_level_gate(res, wd=None, img=None):
+    """右側任務追蹤若出現「達成55級」這類字樣，回傳目標等級；否則 None。
+
+    遊戲的任務追蹤文字顏色較暗，整張 OCR 有時讀不到（例：實測「達成34級」被漏掉）。
+    提供 img 時會再把右上任務區裁切放大 OCR 一次，並接受常見的 OCR 誤字（經成／理成）。
+    """
     parts = []
     for box, text, score in (res or []):
         if score < MIN_CONF:
@@ -418,9 +431,29 @@ def find_level_gate(res, wd=None):
             continue
         parts.append(clean(text))
     joined = "".join(parts)
-    m = re.search(r"(?:達成|达成|达到|到達|到达|已達|已达|達|达)\s*(\d{1,2})\s*[級级]", joined)
+    m = re.search(r"(?:達成|达成|达到|到達|到达|已達|已达|達|达|經成|经成|經成|理成|裡成|経成|成)\s*(\d{1,2})\s*[級级]", joined)
     if m:
         return int(m.group(1))
+    if img is None:
+        return None
+    try:
+        h, w = img.shape[:2]
+        crop = img[int(h * 0.13):int(h * 0.32), int(w * 0.72):w]
+        rgb = np.ascontiguousarray(crop[:, :, ::-1])
+        pil = PILImage.fromarray(rgb)
+        pil = pil.resize((pil.width * 2, pil.height * 2), PILImage.LANCZOS)
+        up = np.array(pil)[:, :, ::-1].copy()
+        res2, _ = ocr(up)
+        joined2 = ""
+        for _box, text, score in (res2 or []):
+            if score >= MIN_CONF:
+                joined2 += _norm_ui_text(text)
+        # 已確認是右側任務欄，這裡只要抓「XX級」；OCR 常把「達成」讀成「經成／理成／完成」
+        m2 = re.search(r"(\d{1,2})\s*[級级]", joined2)
+        if m2:
+            return int(m2.group(1))
+    except Exception:
+        pass
     return None
 
 def read_player_level(img):
@@ -450,9 +483,9 @@ def find_difficulty_box(res, tier, hg):
         if score < MIN_CONF:
             continue
         cx, cy = _box_center(box)
-        if cy > hg * 0.35:
+        if cy > hg * 0.20:  # 只認最上面的難度頁籤；不要點到地圖上的「1層困難」文字
             continue
-        t = clean(text)
+        t = _norm_ui_text(text)
         if tier == "困難" and "非常" in t:
             continue
         if any(a in t for a in FARM_DIFFICULTY_ALIASES[tier]):
@@ -467,7 +500,7 @@ def parse_dungeon_page(res, player_level, wd, hg):
     不是關卡詳情頁、讀不到、或是深層副本就回傳 None（交由原有流程處理）。
     """
     try:
-        items = [(box, clean(text), float(score)) for box, text, score in (res or [])
+        items = [(box, _norm_ui_text(text), float(score)) for box, text, score in (res or [])
                  if score >= MIN_CONF]
         joined = "".join(t for _b, t, _s in items)
         if "深層" in joined or "深层" in joined:
@@ -504,6 +537,27 @@ def parse_dungeon_page(res, player_level, wd, hg):
                 "desired": desired, "desired_level": desired_level, "click_xy": click_xy}
     except Exception:
         return None
+
+def best_farm_target(player_level):
+    """依 DUNGEON_LEVELS 找出目前等級下「建議等級最高」的可進入普通副本。
+
+    回傳 (best_level, [(副本名, 樓層, 難度), ...])；找不到回 (0, [])。
+    這是給半自動刷本的安全鎖：避免把 Lv.22 的難度當成 Lv.32 的練級本。
+    """
+    best_level = 0
+    best = []
+    try:
+        for (name, floor), tiers in DUNGEON_LEVELS.items():
+            for tier, lv in tiers.items():
+                if lv <= int(player_level):
+                    if lv > best_level:
+                        best_level = lv
+                        best = [(name, floor, tier)]
+                    elif lv == best_level:
+                        best.append((name, floor, tier))
+    except Exception:
+        return (0, [])
+    return (best_level, best)
 
 def find_entry_cost(res, wd, hg):
     """從右下角「10 進入」讀出進場費用。讀不到回 None。"""
@@ -559,7 +613,7 @@ ENHANCE_GREEN_MIN = 800
 def _norm_ui_text(text):
     """OCR 文字正規化（給對話/按鈕比對用；保留 / 和數字）。"""
     t = re.sub(r"\s+", "", str(text))
-    for a, b in (("传", "傳"), ("伝", "傳"), ("达", "達"), ("确", "確"), ("认", "認"),
+    for a, b in (("传", "傳"), ("伝", "傳"), ("赛", "賽"), ("达", "達"), ("确", "確"), ("认", "認"),
                  ("强", "強"), ("无", "無"), ("会", "會"), ("将", "將"),
                  ("装", "裝"), ("备", "備"), ("与", "與"), ("击", "擊"),
                  ("动", "動"), ("画", "畫"), ("级", "級"), ("难", "難"),
@@ -636,7 +690,9 @@ def find_enhance_button(res, img, wd, hg):
                 continue
             cx, cy = _box_center(box)
             t = _norm_ui_text(text)
-            if "強化+1" in t:
+            # OCR 有時會在進出副本的過場把左上角其他文字讀成「強化+1」；
+            # 真正按鈕固定在右下綠色區，必須同時符合位置才接受 OCR 命中。
+            if "強化+1" in t and cx > wd * 0.60 and cy > hg * 0.85:
                 return (int(cx), int(cy))
             if cy < hg * 0.13 and "刻印強化" in t and len(t) <= 8:
                 header = True
@@ -898,7 +954,7 @@ def main():
             if AUTO_FARM and not farm_disabled:
                 if not farm_armed and now >= farm_check_cd:
                     farm_check_cd = now + 1.5
-                    target_level = find_level_gate(res, wd)
+                    target_level = find_level_gate(res, wd, img)
                     if target_level:
                         lvl = read_player_level(img)
                         if lvl is not None and lvl < target_level:
@@ -1004,7 +1060,9 @@ def main():
 
             # 2) 升級獎勵畫面
             if time.time() >= reward_cd:
-                is_reward = has_any(res, REWARD_TRIGGERS) or (not moving and is_reward_screen(img, wd, hg))
+                is_reward = has_any(res, REWARD_TRIGGERS) or (
+                    not moving and not has_any(res, REWARD_EXCLUDE_TRIGGERS)
+                    and is_reward_screen(img, wd, hg))
                 if is_reward:
                     cb = find_reward_confirm(img, wd, hg)
                     if cb:
@@ -1048,7 +1106,13 @@ def main():
                     allow_enter = True
                     if AUTO_FARM and farm_armed:
                         plan = parse_dungeon_page(res, farm_level or 0, wd, hg)
-                        if plan:
+                        if plan is None:
+                            allow_enter = False
+                            if now >= farm_wait_cd:
+                                farm_wait_cd = now + 8.0
+                                print("  [卡等刷本] 這一頁沒有 Lv.xx 建議（可能是地圖／副本總覽）→ 為了避免進錯難度，先不進入。")
+                                print("  → 請手動選好副本與樓層，開到有「Lv.xx 建議」與「進入」按鈕的關卡詳情頁。")
+                        else:
                             if plan["desired"] is None:
                                 allow_enter = False
                                 if now >= farm_wait_cd:
@@ -1080,9 +1144,23 @@ def main():
                                     farm_wait_cd = now + 6.0
                                     print("  [卡等刷本] 無法切到「%s」，先用畫面目前的 Lv.%d 難度進入。"
                                           % (plan["desired"], plan["recommended"]))
+                            elif FARM_REQUIRE_HIGHEST:
+                                best_level, best_targets = best_farm_target(farm_level or 0)
+                                if best_level and plan["recommended"] < best_level:
+                                    allow_enter = False
+                                    if now >= farm_wait_cd:
+                                        farm_wait_cd = now + 8.0
+                                        target_text = "、".join(
+                                            "%s %d層 %s" % (nm, fl, tr) for nm, fl, tr in best_targets)
+                                        print("  [卡等刷本] 目前開的是 %s %d層「%s」建議 Lv.%d；"
+                                              % (plan["name"], plan["floor"], plan["desired"], plan["recommended"]))
+                                        print("  → 以 Lv.%s 計，建議等級最高的可進入副本是：%s（建議 Lv.%d）。先不進入。"
+                                              % (farm_level, target_text, best_level))
+                                        print("  → 請改開上面那個副本／樓層的關卡詳情頁（有 Lv.xx 建議）。")
+                                else:
+                                    farm_diff_tries = 0
                             else:
                                 farm_diff_tries = 0
-                        # plan 是 None（例如副本總覽頁、OCR 讀不到 Lv.xx）：用畫面上目前選的難度直接進入
                     if allow_enter and AUTO_FARM and farm_armed:
                         cost = find_entry_cost(res, wd, hg)
                         if cost is None:
