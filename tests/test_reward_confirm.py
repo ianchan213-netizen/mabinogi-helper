@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""升級獎勵「確定」按鈕辨識的回歸測試（不需要遊戲或螢幕）。"""
+"""畫面辨識回歸測試（升級獎勵按鈕、跳過動畫文字；不需要遊戲或螢幕）。"""
 import os
 import sys
 import unittest
@@ -67,6 +67,27 @@ class RewardConfirmTest(unittest.TestCase):
 
         self.assertIsNotNone(found)
         self.assertAlmostEqual(found[0], centres[0], delta=5)
+
+
+class SkipAnimationTargetTest(unittest.TestCase):
+    def test_skip_animation_text_is_targeted(self):
+        for text in ("跳過動畫", "跳过动画"):
+            best = None
+            for prio, words, _odx, _ody in helper.TARGETS:
+                score = max(helper.coverage(text, word) for word in words)
+                if score >= helper.MIN_SCORE and (best is None or prio < best[0]):
+                    best = (prio, score)
+            self.assertIsNotNone(best, text)
+            self.assertEqual(best[0], 1, text)
+
+    def test_short_ocr_result_still_reaches_threshold(self):
+        # 實際 OCR 可能漏掉最後一字；前三字仍應達到 0.75。
+        score = max(helper.coverage("跳過動", word) for _p, words, _x, _y in helper.TARGETS for word in words)
+        self.assertGreaterEqual(score, helper.MIN_SCORE)
+
+    def test_unrelated_animation_word_does_not_trigger_skip(self):
+        score = max(helper.coverage("動畫", word) for _p, words, _x, _y in helper.TARGETS for word in words)
+        self.assertLess(score, helper.MIN_SCORE)
 
 
 if __name__ == "__main__":
