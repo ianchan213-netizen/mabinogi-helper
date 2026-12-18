@@ -106,6 +106,39 @@ class EnhanceGuideTest(unittest.TestCase):
         self.assertAlmostEqual(found[0], 975, delta=5)
         self.assertAlmostEqual(found[1], 935, delta=5)
 
+    def test_enhance_text_outside_button_zone_is_ignored(self):
+        # 實測進出副本的過場 OCR 曾在左上角誤讀出「強化+1」，不能因此送點擊。
+        res = [item("強化+1", 57, 236)]
+        self.assertIsNone(helper.find_enhance_button(
+            res, np.zeros((HEIGHT, WIDTH, 3), dtype=np.uint8), WIDTH, HEIGHT))
+
+
+class DungeonClearScreenTest(unittest.TestCase):
+    def test_dungeon_clear_title_clicks_center_continue(self):
+        res = [item("地下城通關！", 610, 178)]
+        hit = helper.match_screen_rule(res)
+        self.assertIsNotNone(hit)
+        self.assertAlmostEqual(hit[0], 0.5, places=3)
+        self.assertAlmostEqual(hit[1], 0.902, places=3)
+
+    def test_mission_clear_rule_still_wins_for_quest_screen(self):
+        res = [item("任務通關！！！", 500, 180)]
+        hit = helper.match_screen_rule(res)
+        self.assertAlmostEqual(hit[0], 0.456, places=3)
+
+    def test_loot_screen_with_ocr_missed_character_clicks_repeat_button(self):
+        # 實測 OCR 把「發現的戰利品」讀成「發現的利品」；這是暗底卡片，不能誤判升級獎勵。
+        res = [item("發現的利品", 500, 480), item("再次挑戰", 620, 930)]
+        self.assertTrue(helper.has_any(res, helper.REWARD_EXCLUDE_TRIGGERS))
+        hit = helper.match_screen_rule(res)
+        self.assertIsNotNone(hit)
+        self.assertAlmostEqual(hit[0], 0.497, places=3)
+        self.assertAlmostEqual(hit[1], 0.903, places=3)
+
+    def test_actual_levelup_reward_is_not_excluded(self):
+        res = [item("請選擇升級獎勵", 500, 150)]
+        self.assertFalse(helper.has_any(res, helper.REWARD_EXCLUDE_TRIGGERS))
+
 
 if __name__ == "__main__":
     unittest.main()
