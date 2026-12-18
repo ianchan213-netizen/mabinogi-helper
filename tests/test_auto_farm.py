@@ -45,6 +45,13 @@ class LevelGateTest(unittest.TestCase):
         res = [ocr_item("冒險家的上進心", 900, 300), ocr_item("22/297", 900, 500)]
         self.assertIsNone(helper.find_level_gate(res, 1000))
 
+    def test_dark_tracker_line_is_recovered_from_upscaled_right_crop(self):
+        # 實機 1225x979 截圖上整張 OCR 漏掉「達成34級」，裁切放大後讀成「經成34级」。
+        img = np.zeros((979, 1225, 3), dtype=np.uint8)
+        fake = [ocr_item("經成34级", 100, 60, score=0.87)]
+        with mock.patch.object(helper, "ocr", return_value=(fake, None)):
+            self.assertEqual(helper.find_level_gate([], 1225, img), 34)
+
 
 class DungeonPageTest(unittest.TestCase):
     def test_too_low_level_refuses_to_enter(self):
@@ -122,6 +129,22 @@ class SilverAndCostTest(unittest.TestCase):
         res = [ocr_item("回來吧古戰場", 110, 65), ocr_item("27", 55, 78, score=1.0)]
         with mock.patch.object(helper, "ocr", return_value=(res, None)):
             self.assertEqual(helper.read_player_level(img), 27)
+
+
+class HighestFarmTargetTest(unittest.TestCase):
+    def test_level_32_target_is_severs_floor1_hard_not_floor2_normal(self):
+        level, targets = helper.best_farm_target(32)
+        self.assertEqual(level, 32)
+        self.assertIn(("賽維爾地下城", 1, "困難"), targets)
+        self.assertNotIn(("賽維爾地下城", 2, "一般"), targets)
+
+    def test_level_54_target_matches_reference_video(self):
+        level, targets = helper.best_farm_target(54)
+        self.assertEqual(level, 54)
+        self.assertIn(("南方廢墟", 2, "一般"), targets)
+
+    def test_no_dungeon_available_at_level_1(self):
+        self.assertEqual(helper.best_farm_target(1), (0, []))
 
 
 if __name__ == "__main__":
